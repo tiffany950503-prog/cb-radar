@@ -373,30 +373,269 @@ def selected_rows(event, data, brush="brush", point=None):
     return data[keep]
 
 
+TABLE_COLS = {"cb_id": "代號", "cb_name": "名稱", "cb_style": "債股性", "cb_close": "可轉債價",
+              "premium": "溢價率", "ytp": "賣回收益率", "emp_delta": "實證 Delta", "volume": "成交（張）"}
+
+
+def cb_table(rows, key, sort="premium", ascending=True, limit=None, extra=None):
+    """可轉債名單＋「前往個股頁」。extra：額外要顯示的指標欄位。"""
+    cols = dict(TABLE_COLS)
+    for c in extra or []:
+        cols[c] = label(c)
+    rows = rows.sort_values(sort, ascending=ascending)
+    if limit:
+        rows = rows.head(limit)
+    show = rows[list(cols)].rename(columns=cols)
+    config = {"實證 Delta": st.column_config.NumberColumn(format="%.2f")}
+    for c in cols:
+        if c in METRIC_OPTS and METRIC_OPTS[c][1].endswith("%"):
+            config[cols[c]] = st.column_config.NumberColumn(format="percent")
+    st.dataframe(show, hide_index=True, width="stretch", column_config=config)
+    pick = st.selectbox("想深入看哪一檔？", rows["cb_id"] + " " + rows["cb_name"], key=f"{key}-pick")
+    st.button("前往個股頁", key=f"{key}-go", on_click=go_to_detail, args=(pick.split()[0],))
+
+
 def show_selection(rows, key):
     if rows.empty:
         st.caption("在圖上按住滑鼠拖曳框選一塊區域，下面就會列出框到的可轉債。")
         return
-    cols = {"cb_id": "代號", "cb_name": "名稱", "cb_style": "債股性", "cb_close": "可轉債價", "premium": "溢價率",
-            "ytp": "賣回收益率", "emp_delta": "實證 Delta", "volume": "成交（張）"}
-    show = rows[list(cols)].rename(columns=cols).sort_values("溢價率")
-    st.write(f"框選到 **{len(show)}** 檔")
-    st.dataframe(show, hide_index=True, width="stretch", column_config={
-        "溢價率": st.column_config.NumberColumn(format="percent"),
-        "賣回收益率": st.column_config.NumberColumn(format="percent"),
-        "實證 Delta": st.column_config.NumberColumn(format="%.2f")})
-    pick = st.selectbox("查看個股頁", rows["cb_id"] + " " + rows["cb_name"], key=f"{key}-pick")
-    st.button("前往", key=f"{key}-go", on_click=go_to_detail, args=(pick.split()[0],))
+    st.write(f"框選到 **{len(rows)}** 檔")
+    cb_table(rows, key)
+
+
+def style_encoding():
+    """債股性的顏色、點圖例篩選。"""
+    pick = alt.selection_point(name="style_pick", fields=["cb_style"], bind="legend")
+    color = alt.Color("cb_style:N", title="債股性", scale=STYLE_SCALE, legend=alt.Legend(orient="top"))
+    return pick, color, alt.condition(pick, alt.value(0.8), alt.value(0.08))
+
+
+def scatter(pts, x, y, key, *, log=False, trend=True, diag=False, hline=None, vline=None, select=True,
+            height=420):
+    """互動散佈圖：tooltip、點圖例篩選、框選列名單。diag＝畫 y = x 線；hline／vline＝參考線。"""
+    style_pick, color, fade = style_encoding()
+    base = alt.Chart(pts)
+    dots = base.mark_circle(size=70, stroke="white", strokeWidth=0.5).encode(
+        x=alt.X(**axis(x, log=log)), y=alt.Y(**axis(y, log=log)), color=color, opacity=fade,
+        tooltip=TOOLTIP + [alt.Tooltip(f"{x}:Q", title=label(x), format=METRIC_OPTS[x][1]),
+                           alt.Tooltip(f"{y}:Q", title=label(y), format=METRIC_OPTS[y][1])])
+    brush = alt.selection_interval(name="brush", encodings=["x", "y"])
+    layers = [dots.add_params(brush, style_pick) if select else dots.add_params(style_pick)]
+    if trend:
+        layers.append(base.transform_regression(x, y).mark_line(color="gray", strokeDash=[5, 4])
+                      .encode(x=f"{x}:Q", y=f"{y}:Q"))
+    if diag:
+        lo, hi = float(min(pts[x].min(), pts[y].min())), float(max(pts[x].max(), pts[y].max()))
+        layers.append(alt.Chart(pd.DataFrame({x: [lo, hi], y: [lo, hi]})).mark_line(color="#888")
+                      .encode(x=f"{x}:Q", y=f"{y}:Q"))
+    if hline is not None:
+        layers.append(alt.Chart(pd.DataFrame({"h": [hline]})).mark_rule(color="#888", strokeDash=[2, 2])
+                      .encode(y="h:Q"))
+    if vline is not None:
+        layers.append(alt.Chart(pd.DataFrame({"v": [vline]})).mark_rule(color="#888", strokeDash=[2, 2])
+                      .encode(x="v:Q"))
+    chart = alt.layer(*layers).properties(height=height)
+    if not select:
+        st.altair_chart(chart, width="stretch")
+        return pts.iloc[0:0]
+    event = st.altair_chart(chart, width="stretch", on_select="rerun", key=key)
+    return selected_rows(event, pts)
+
+
+# 推薦的指標組合：每一組都是一個有意義的問題
+COMBOS = [
+    dict(name="波動度 × 溢價率", x="stock_vol", y="premium", trend=True,
+         q="股票波動越大，可轉債是不是越貴？",
+         read=["可轉債裡含有「轉換權」，本質是一個選擇權；股票波動越大，選擇權越值錢，理論上溢價率會越高。",
+               "趨勢線往右上 → 市場有替波動付錢，符合理論。",
+               "**右下角**（波動大、溢價卻低）是相對便宜的轉換權，值得進一步看。"]),
+    dict(name="溢價率 × 實證 Delta", x="premium", y="emp_delta", trend=True,
+         q="溢價率越低，可轉債真的越跟著股票動嗎？",
+         read=["實證 Delta：股價漲 1%，可轉債實際平均漲幾 %。",
+               "理論上溢價率越低越貼近股票，所以點應該由左上往右下排列。",
+               "**偏離趨勢線很遠的點**代表「理論」和「實際走勢」不一致，可能是成交太少或有特殊事件。"]),
+    dict(name="價內程度 × 溢價率", x="moneyness", y="premium", trend=False, vline=0, hline=0,
+         q="股價離轉換價越遠，溢價怎麼變？",
+         read=["價內程度 > 0：股價已經高於轉換價，換成股票划算。",
+               "越往右（價內越深），溢價率通常越低，可轉債幾乎等於股票。",
+               "越往左（價外越深），可轉債價格主要靠債券價值支撐，溢價率會很高。這就是可轉債「進可攻、退可守」的形狀。"]),
+    dict(name="賣回收益率 × 溢價率", x="ytp", y="premium", trend=False, vline=0, hline=0,
+         q="有沒有「退可守、又進可攻」的可轉債？",
+         read=["橫軸越右：現在買、到賣回日賣回，年化報酬越高（下檔保護）。",
+               "縱軸越低：越貼近股票（上檔參與）。",
+               "**右下角**兩者兼具。但賣回收益率特別高，常代表市場擔心公司還不出錢，要搭配公司體質判斷。"]),
+    dict(name="剩餘年限 × 溢價率", x="years_left", y="premium", trend=True,
+         q="快到期的可轉債，溢價會不會變小？",
+         read=["轉換權的「時間價值」會隨到期日接近而減少。",
+               "越靠左（快到期）的點，溢價率通常越低，因為剩下的時間不多，多付的溢價很難回本。"]),
+    dict(name="股票 vs 可轉債區間報酬", x="stock_period_ret", y="cb_period_ret", trend=False, diag=True,
+         q="這段期間，可轉債有沒有跟上股票？",
+         read=["灰色實線是 y = x：點在線上代表可轉債和股票漲跌一樣多。",
+               "股票上漲時，可轉債通常漲得比較少（點在線下方）；股票下跌時跌得也比較少（點在線上方），這就是「不對稱」的報酬。"]),
+    dict(name="法人買超 × 溢價率", x="inst_net_5d", y="premium", trend=False, vline=0,
+         q="法人在買的股票，可轉債貴不貴？",
+         read=["橫軸是外資、投信、自營商近 5 日買賣超（張），反映籌碼動向。",
+               "**右下角**：法人在買、可轉債溢價又低，想參與股價上漲時可以優先研究。"]),
+]
+
+
+def apply_combo(combo):
+    st.session_state["xy-x"], st.session_state["xy-y"] = combo["x"], combo["y"]
+
+
+def swap_axes():
+    st.session_state["xy-x"], st.session_state["xy-y"] = st.session_state["xy-y"], st.session_state["xy-x"]
+
+
+def xy_explorer(data):
+    """自訂散佈圖：左邊選軸看圖，右邊推薦組合。"""
+    keys = list(METRIC_OPTS)
+    st.session_state.setdefault("xy-x", "stock_vol")
+    st.session_state.setdefault("xy-y", "premium")
+    main, side = st.columns([3, 1], gap="large")
+    with side:
+        st.markdown("**推薦組合**")
+        st.caption("不知道選什麼？點一個試試看。")
+        current = (st.session_state["xy-x"], st.session_state["xy-y"])
+        for i, c in enumerate(COMBOS):
+            st.button(c["name"], key=f"combo-{i}", on_click=apply_combo, args=(c,), width="stretch", help=c["q"],
+                      type="primary" if (c["x"], c["y"]) == current else "secondary")
+    with main:
+        c1, c2, c3 = st.columns([5, 1, 5], vertical_alignment="bottom")
+        x = c1.selectbox("橫軸", keys, format_func=label, key="xy-x")
+        c2.button("⇄", key="xy-swap", on_click=swap_axes, help="對調橫軸和縱軸")
+        y_keys = [k for k in keys if k != x]      # 縱軸不能和橫軸一樣
+        if st.session_state["xy-y"] not in y_keys:
+            st.session_state["xy-y"] = "premium" if x != "premium" else "emp_delta"
+        y = c3.selectbox("縱軸", y_keys, format_func=label, key="xy-y")
+        o1, o2 = st.columns(2)
+        do_trim = o1.checkbox("排除極端值（前後 2%）", True, key="xy-trim")
+        log = o2.checkbox("壓縮極端值（對數刻度）", key="xy-log")
+
+        combo = next((c for c in COMBOS if (c["x"], c["y"]) == (x, y)), None)
+        if combo:
+            st.markdown(f"##### {combo['q']}")
+        pts = trim(data.dropna(subset=[x, y]), [x, y], do_trim)
+        if pts.empty:
+            st.info("這兩個指標目前沒有共同的資料。歷史指標需要多累積幾天。")
+            return
+        corr = pts[x].corr(pts[y])
+        st.caption(f"{len(pts)} 檔同時有這兩個指標。" +
+                   (f"相關係數 **{corr:+.2f}**（接近 ±1 關係很強，接近 0 沒什麼關係）。" if pd.notna(corr) else ""))
+        opts = dict(trend=True) if not combo else {k: combo[k] for k in ("trend", "diag", "hline", "vline") if k in combo}
+        rows = scatter(pts, x, y, "xy-chart", log=log, **opts)
+        if combo:
+            with st.container(border=True):
+                st.markdown("**怎麼看這張圖**")
+                for line in combo["read"]:
+                    st.markdown(f"- {line}")
+        show_selection(rows, "xy")
+
+
+# ── 新手導覽 ──
+def style_sentence(data):
+    counts = data["cb_style"].value_counts()
+    top = max(["股性", "平衡", "債性"], key=lambda s: counts.get(s, 0))
+    meaning = {"股性": "多數可轉債跟著股價漲跌，市場偏強。",
+               "平衡": "多數可轉債同時有股票和債券的特性。",
+               "債性": "多數可轉債價格主要靠債券價值撐著，跟股價連動較弱，跌幅也比較有限。"}[top]
+    return f"今天有成交的 {len(data)} 檔裡，**{top}最多（{counts.get(top, 0)} 檔）**：{meaning}"
+
+
+GUIDE_QUESTIONS = ["哪些跟股票幾乎同步？", "哪些跌下去有保護？", "有沒有比股票還便宜的？", "可轉債有沒有跟上股票？"]
+
+
+def guided(data):
+    st.info("第一次來嗎？照 **① → ② → ③** 的順序往下看就好，每一步只看一張圖。"
+            "想自己組合指標，再切到上面的「完整分析」。")
+
+    # ① 先看全貌
+    st.subheader("① 先看全貌：今天的可轉債偏股票還是偏債券？")
+    counts = data["cb_style"].value_counts()
+    c1, c2, c3 = st.columns(3)
+    c1.metric("股性（像股票）", f"{counts.get('股性', 0)} 檔", help=f"溢價率 ≤ {M.EQUITY_PREMIUM:.0%}")
+    c2.metric("平衡", f"{counts.get('平衡', 0)} 檔")
+    c3.metric("債性（像債券）", f"{counts.get('債性', 0)} 檔", help=f"溢價率 ≥ {M.BOND_PREMIUM:.0%}")
+    st.markdown(style_sentence(data))
+    with st.expander("看圖：股債性地圖", expanded=False):
+        pts = trim(data.dropna(subset=["conv_value", "cb_close"]), ["conv_value", "cb_close"], True)
+        scatter(pts, "conv_value", "cb_close", "g-map", trend=False, diag=True, hline=100, select=False)
+        st.markdown("- 灰色實線：可轉債價 = 轉換價值（溢價率 0）。**貼著這條線的是股性**。\n"
+                    "- 虛線：面額 100。**左邊那群被撐在 100 附近的是債性**，股價再跌，可轉債也跌不太下去。\n"
+                    "- 這條「先平、後往上」的曲線，就是可轉債「退可守、進可攻」的樣子。")
+
+    # ② 選一個問題
+    st.subheader("② 挑一個你想問的問題")
+    q = st.radio("問題", GUIDE_QUESTIONS, horizontal=True, key="g-q", label_visibility="collapsed")
+    with st.container(border=True):
+        if q == GUIDE_QUESTIONS[0]:
+            st.markdown("想參與股票上漲、又想要比股票多一點保護？先找**溢價率低、實證 Delta 高**的可轉債。")
+            pts = data.dropna(subset=["premium", "emp_delta"])
+            pts = trim(pts, ["premium", "emp_delta"], True)
+            scatter(pts, "premium", "emp_delta", "g-q1", select=False, height=340)
+            st.markdown("- 橫軸越左＝溢價越低；縱軸越高＝股價漲 1%，可轉債實際漲越多。\n- **左上角**就是答案。")
+            hit = data[(data["premium"] <= M.EQUITY_PREMIUM) & (data["emp_delta"] >= 0.6)]
+            st.markdown(f"**符合的可轉債（溢價率 ≤ {M.EQUITY_PREMIUM:.0%}、實證 Delta ≥ 0.6）：{len(hit)} 檔**")
+            if len(hit):
+                cb_table(hit, "g-q1", sort="emp_delta", ascending=False)
+        elif q == GUIDE_QUESTIONS[1]:
+            st.markdown("可轉債可以在「賣回日」用約定價格賣回給公司。**賣回收益率**＝現在買、到時候賣回的年化報酬，"
+                        "大於 0 代表就算股價不漲，持有到賣回日也不會虧（前提是公司付得出錢）。")
+            hit = data[data["ytp"] > 0]
+            top = hit.nlargest(10, "ytp").assign(label=lambda d: d["cb_name"] + "（" + d["cb_id"] + "）")
+            if top.empty:
+                st.info("目前沒有賣回收益率大於 0 的可轉債。")
+            else:
+                _, color, _ = style_encoding()
+                st.altair_chart(alt.Chart(top).mark_bar().encode(
+                    x=alt.X("ytp:Q", title="賣回收益率（年化）", axis=alt.Axis(format=".0%")),
+                    y=alt.Y("label:N", title=None, sort="-x", axis=alt.Axis(labelLimit=220)),
+                    color=color, tooltip=TOOLTIP).properties(height=alt.Step(24)), width="stretch")
+                st.warning("收益率**特別高**（例如超過 10%）通常不是撿到便宜，而是市場擔心公司還不出錢，"
+                           "價格才被壓低。比較穩健的是收益率 0～5%、成交量又正常的。")
+                st.markdown(f"**賣回收益率 > 0 的可轉債：{len(hit)} 檔**")
+                cb_table(hit, "g-q2", sort="ytp", ascending=False)
+        elif q == GUIDE_QUESTIONS[2]:
+            st.markdown("**溢價率 < 0（折價）**：可轉債比換成的股票還便宜。理論上可以「買可轉債、轉換、賣股票」賺價差，"
+                        "但要已經可以轉換、而且有成交量才有意義。")
+            hit = data[(data["premium"] < 0) & ~data["conv_not_started"] & (data["volume"].fillna(0) >= 10)]
+            st.markdown(f"**已可轉換、成交 ≥ 10 張、折價的可轉債：{len(hit)} 檔**")
+            if len(hit):
+                cb_table(hit, "g-q3", sort="premium")
+            else:
+                st.caption("今天沒有。折價通常很小、也很快被套利者消除，所以「沒有」是正常的。")
+            st.caption("實際操作還要扣掉手續費、證交稅，而且轉換要等幾個工作天才拿到股票，這段期間股價可能變動，"
+                       "所以小幅折價不一定真的賺得到。")
+        else:
+            st.markdown("可轉債的特色是**不對稱報酬**：股票漲時跟著漲（但少一點），股票跌時跌得更少。看看這段期間是不是這樣。")
+            pts = trim(data.dropna(subset=["stock_period_ret", "cb_period_ret"]),
+                       ["stock_period_ret", "cb_period_ret"], True)
+            scatter(pts, "stock_period_ret", "cb_period_ret", "g-q4", trend=False, diag=True, select=False, height=360)
+            n_days = len(available_days())
+            st.markdown(f"- 期間：目前累積的 {n_days} 個交易日。灰線是「可轉債和股票漲跌一樣多」。\n"
+                        "- 右半邊（股票上漲）的點多在線**下方**：漲得比股票少。\n"
+                        "- 左半邊（股票下跌）的點多在線**上方**：跌得比股票少。這就是可轉債的保護。")
+
+    # ③ 深入一檔
+    st.subheader("③ 深入一檔")
+    st.markdown("在上面的名單選一檔、按「前往個股頁」，可以看它的價格走勢、轉換條件和提醒。"
+                "看不懂的名詞，可以到左邊的「新手專區」查。")
 
 
 def page_metrics():
     st.header("指標分析")
-    st.write("把可轉債（債券面＋轉換權）和普通股（波動、籌碼）的指標放在一起看。"
-             "圖表都可以互動：滑鼠移上去看數字、拖曳框選、點圖例只看某一類。")
+    view = st.segmented_control("怎麼看", ["新手導覽", "完整分析"], default="新手導覽", key="m-view",
+                                label_visibility="collapsed") or "新手導覽"
 
     data = M.add_metrics(df, day).join(load_history_metrics(), on="cb_id")
     data["turnover_m"] = data["turnover"] / 1e6
 
+    if view == "新手導覽":
+        guided(data[data["traded_today"] & ~data["is_exchangeable"]])
+        return
+
+    st.write("把可轉債（債券面＋轉換權）和普通股（波動、籌碼）的指標放在一起看。"
+             "圖表都可以互動：滑鼠移上去看數字、拖曳框選、點圖例只看某一類。")
     with st.expander("篩選條件", expanded=False):
         c1, c2, c3, c4 = st.columns(4)
         only_traded = c1.checkbox("只看有成交", value=True, key="m-traded")
@@ -428,13 +667,15 @@ def page_metrics():
     st.caption(f"歷史指標（波動度、區間報酬、實證 Delta）用目前累積的 {n_days} 個交易日計算，"
                f"資料天數越多越穩定。實證 Delta 至少要 {M.MIN_PAIRS} 組「兩天都有成交」的報酬才計算。")
 
-    tab_map, tab_xy, tab_dist, tab_rank, tab_trend, tab_def = st.tabs(
-        ["股債性地圖", "自訂散佈圖", "分布", "排行", "市場趨勢", "指標說明"])
-    style_pick = alt.selection_point(name="style_pick", fields=["cb_style"], bind="legend")
-    color = alt.Color("cb_style:N", title="債股性", scale=STYLE_SCALE, legend=alt.Legend(orient="top"))
-    fade = alt.condition(style_pick, alt.value(0.8), alt.value(0.08))
+    tab_xy, tab_map, tab_dist, tab_rank, tab_trend, tab_def = st.tabs(
+        ["自訂散佈圖", "股債性地圖", "分布", "排行", "市場趨勢", "指標說明"])
+    style_pick, color, fade = style_encoding()
 
-    # 1. 股債性地圖：可轉債價 vs 轉換價值
+    # 1. 自訂散佈圖：任選兩個指標＋推薦組合
+    with tab_xy:
+        xy_explorer(data)
+
+    # 2. 股債性地圖：可轉債價 vs 轉換價值
     with tab_map:
         st.caption("橫軸是轉換價值、縱軸是可轉債價。虛線上的點溢價率 = 0；越往右上越貼著虛線（股性），"
                    "左邊的點價格被債券價值撐在 100 附近（債性）。泡泡大小是成交金額。")
@@ -458,34 +699,6 @@ def page_metrics():
         else:
             chart = alt.layer(dots.add_params(style_pick), diag, floor).properties(height=480).interactive()
             st.altair_chart(chart, width="stretch")
-
-    # 2. 自訂散佈圖：任選兩個指標
-    with tab_xy:
-        keys = list(METRIC_OPTS)
-        c1, c2, c3 = st.columns([2, 2, 1])
-        x = c1.selectbox("橫軸", keys, index=keys.index("stock_vol"), format_func=label, key="xy-x")
-        y = c2.selectbox("縱軸", keys, index=keys.index("premium"), format_func=label, key="xy-y")
-        log = c3.checkbox("壓縮極端值（對數刻度）", key="xy-log")
-        pts = data.dropna(subset=[x, y])
-        pts = trim(pts, [x, y], st.checkbox("排除極端值（前後 2%）", True, key="xy-trim"))
-        st.caption(f"{len(pts)} 檔同時有「{label(x)}」和「{label(y)}」。虛線是趨勢線（線性迴歸）。")
-        if pts.empty:
-            st.info("這兩個指標目前沒有共同的資料。歷史指標需要多累積幾天。")
-        else:
-            corr = pts[x].corr(pts[y])
-            if pd.notna(corr):
-                st.write(f"相關係數：**{corr:+.2f}**（接近 ±1 代表兩個指標關係很強，接近 0 代表沒什麼關係）")
-            brush = alt.selection_interval(name="brush", encodings=["x", "y"])
-            base = alt.Chart(pts)
-            dots = base.mark_circle(size=70, stroke="white", strokeWidth=0.5).encode(
-                x=alt.X(**axis(x, log=log)), y=alt.Y(**axis(y, log=log)), color=color, opacity=fade,
-                tooltip=TOOLTIP + [alt.Tooltip(f"{x}:Q", title=label(x), format=METRIC_OPTS[x][1]),
-                                   alt.Tooltip(f"{y}:Q", title=label(y), format=METRIC_OPTS[y][1])])
-            trend = base.transform_regression(x, y).mark_line(color="gray", strokeDash=[5, 4]).encode(
-                x=f"{x}:Q", y=f"{y}:Q")
-            chart = alt.layer(dots.add_params(brush, style_pick), trend).properties(height=460)
-            event = st.altair_chart(chart, width="stretch", on_select="rerun", key="xy-chart")
-            show_selection(selected_rows(event, pts), "xy")
 
     # 3. 分布：直方圖＋各類別箱型圖
     with tab_dist:
